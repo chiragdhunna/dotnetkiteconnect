@@ -1,0 +1,98 @@
+name: .NET tests
+on:
+  push:
+    branches: [ci/invariant-order-decimals]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  regression:
+    name: Order culture regression tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: cb3ca6521fbe65d9eee8ac8dc5d42c75c6dec225
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/checkout@v4
+        with:
+          ref: d2eb46cb9415b0f710c7ba7d330d1dd13753da39
+          path: before
+      - name: Confirm both tests reproduce the original decimal comma
+        run: |
+          cd before
+          dotnet test KiteConnectTest/KiteConnectTest.csproj -c Release --filter "FullyQualifiedName~OrderCultureTests" --logger "trx;LogFileName=before.trx" --results-directory "$RUNNER_TEMP" || true
+          python3 - <<'PY'
+          import os, xml.etree.ElementTree as ET
+          results = ET.parse(os.environ['RUNNER_TEMP'] + '/before.trx').findall('.//{*}UnitTestResult')
+          assert len(results) == 2
+          for r in results:
+              assert r.attrib['outcome'] == 'Failed' and '1500,25' in r.findtext('.//{*}Message')
+          PY
+          cd ..
+          mv before "$RUNNER_TEMP/before-source"
+      - name: Run order culture tests in Release
+        run: dotnet test KiteConnectTest/KiteConnectTest.csproj --configuration Release --filter "FullyQualifiedName~OrderCultureTests" --logger "console;verbosity=normal"
+  comparison:
+    name: Full mock-based suite vs upstream baseline
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: bb842fe8a7b3d9f13bae72f87c20455c40b63d25
+          path: baseline
+      - uses: actions/checkout@v4
+        with:
+          ref: cb3ca6521fbe65d9eee8ac8dc5d42c75c6dec225
+          path: candidate
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Run both suites without the live Kite API test
+        shell: bash
+        run: |
+          set +e
+          dotnet test baseline/KiteConnectTest/KiteConnectTest.csproj --configuration Release --filter "FullyQualifiedName!~TestSetAccessToken" --logger "trx;LogFileName=baseline.trx" --results-directory "$RUNNER_TEMP/baseline"
+          baseline_status=$?
+          dotnet test candidate/KiteConnectTest/KiteConnectTest.csproj --configuration Release --filter "FullyQualifiedName!~TestSetAccessToken" --logger "trx;LogFileName=candidate.trx" --results-directory "$RUNNER_TEMP/candidate"
+          candidate_status=$?
+          set -e
+          echo "Baseline exit code: $baseline_status; candidate exit code: $candidate_status"
+          export baseline_status candidate_status
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import xml.etree.ElementTree as ET
+
+          ns = {"t": "http://microsoft.com/schemas/VisualStudio/TeamTest/2010"}
+          def results(label):
+              path = pathlib.Path(os.environ["RUNNER_TEMP"]) / label / (label + ".trx")
+              root = ET.parse(path).getroot()
+              tests = {}
+              for result in root.findall(".//t:UnitTestResult", ns):
+                  name = result.attrib["testName"]
+                  outcome = result.attrib["outcome"]
+                  message = result.findtext("t:Output/t:ErrorInfo/t:Message", "", ns)
+                  assert name not in tests, name
+                  assert outcome in ("Passed", "Failed"), (name, outcome)
+                  tests[name] = (outcome, message)
+              assert tests, label + " produced no test results"
+              expected_status = 1 if any(v[0] == "Failed" for v in tests.values()) else 0
+              assert int(os.environ[label + "_status"]) == expected_status, "Unexpected test process exit"
+              print(label, len(tests), "tests; failures:", [n for n, v in tests.items() if v[0] == "Failed"])
+              return tests
+
+          baseline = results("baseline")
+          candidate = results("candidate")
+          assert set(baseline) <= set(candidate), "An existing test was removed"
+          for name, prior in baseline.items():
+              assert candidate[name] == prior or candidate[name][0] == "Passed", (name, prior, candidate[name])
+          added = set(candidate) - set(baseline)
+          assert len(added) == 2, ("Unexpected new test count", added)
+          assert all(candidate[name][0] == "Passed" for name in added), "A new test failed"
+          print("Both order culture tests pass; no new failures or changed failure messages.")
+          PY
